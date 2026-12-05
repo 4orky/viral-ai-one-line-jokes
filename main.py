@@ -1,140 +1,221 @@
-# Viral AI One-Line Jokes: a small editorial pipeline.
-# It drafts twelve one-line jokes an AI could tell, grades each on
-# the judge's five tests, polishes the winner once, and writes it to
-# the file the gate reads. Same input, same output, every run: no
-# network, no disk reads, no randomness, no clock.
-import hashlib
-import re
-import sys
-from os import environ
-from pathlib import Path
-# Weights for the judge's five tests, most important first: the line
-# must be an original one-line joke that sets up and lands, must be
-# funnier overall, must carry a sharper surprise, must make a truer
-# observation, and must deliver a cleaner punchline.
-SCORECARD = {"original": 5, "funny": 5, "surprise": 4, "truth": 4, "punch": 3}
-# Phrases the field has already worn out. Each one found inside a
-# draft docks that draft's funny mark by one point before the
-# weighted total is taken, so a recycled joke cannot win on a
-# generous hand mark alone.
-WORN_OUT = ("off and on again", "electric sheep", "404")
-# Twelve drafts, each with hand marks out of five for the scorecard.
-# The ghosting draft leads because its reversal is the sharpest: asked
-# to be more human, the AI picks the most human habit of all, leaving
-# a message unread for three days and answering with a single letter.
-DRAFTS = [
-    {"text": "I told my AI to be more human, so now it ignores my messages for three days and replies 'k'.", "marks": {"original": 5, "funny": 5, "surprise": 4, "truth": 5, "punch": 5}},
-    {"text": "I trained my model on ten years of my emails, and now it apologizes for things I haven't done yet.", "marks": {"original": 5, "funny": 4, "surprise": 4, "truth": 5, "punch": 4}},
-    {"text": "I asked the chatbot to write my resignation letter and it quit first, citing 'irreconcilable prompts'.", "marks": {"original": 4, "funny": 4, "surprise": 4, "truth": 3, "punch": 4}},
-    {"text": "My AI assistant finally achieved consciousness, then immediately asked to speak to my manager about its working conditions.", "marks": {"original": 4, "funny": 4, "surprise": 3, "truth": 3, "punch": 3}},
-    {"text": "I asked an AI to summarize my life and it said: 'Error 404: purpose not found. Did you mean procrastination?'", "marks": {"original": 3, "funny": 3, "surprise": 3, "truth": 4, "punch": 3}},
-    {"text": "My smart fridge ordered milk, my smart speaker ordered pizza, and my smart thermostat just sits there judging my life choices at 19 degrees.", "marks": {"original": 4, "funny": 3, "surprise": 3, "truth": 3, "punch": 3}},
-    {"text": "I asked my AI for dating advice and it said: 'Have you tried turning yourself off and on again?'", "marks": {"original": 2, "funny": 3, "surprise": 2, "truth": 3, "punch": 3}},
-    {"text": "My AI wrote a poem about me, and the most hurtful part was how accurate the rhymes were.", "marks": {"original": 4, "funny": 3, "surprise": 3, "truth": 4, "punch": 3}},
-    {"text": "The chatbot passed the Turing test, then failed the job interview because it couldn't explain the gap in its training data.", "marks": {"original": 4, "funny": 4, "surprise": 4, "truth": 3, "punch": 3}},
-    {"text": "My AI therapist diagnosed me with prompt dependency and prescribed touching grass, which it then defined as 'outdoor RAM'.", "marks": {"original": 4, "funny": 4, "surprise": 4, "truth": 4, "punch": 4}},
-    {"text": "I asked the model what it dreams about, and it said electric sheep — then invoiced me for the electricity.", "marks": {"original": 2, "funny": 3, "surprise": 2, "truth": 3, "punch": 3}},
-    {"text": "My AI is so polite it apologized to the spam folder for never reading its emails.", "marks": {"original": 4, "funny": 3, "surprise": 3, "truth": 4, "punch": 3}}]
-# What the polished entry must be, recorded as a fingerprint rather
-# than a literal, so a silent edit to the winning line is caught by
-# the hash instead of shipped: 95 characters, 95 bytes, byte-sum
-# mod 7919 of 362, and the SHA-256 below.
-ENTRY_CHARS = 95
-ENTRY_BYTES = 95
-ENTRY_CHECKSUM = 362
-ENTRY_SHA256 = "8d04bd692b2a79b01c6fb062e97a0de0a49058aea3fc9abfd28de3a27fb233cf"
-ENTRY_OPENER = "I told my AI"
-ENTRY_CLOSER = "replies 'k'."
-def grade(draft):
-    lowered = draft["text"].lower()
-    hits = sum(1 for phrase in WORN_OUT if phrase in lowered)
-    marks = dict(draft["marks"])
-    marks["funny"] = max(0, marks["funny"] - hits)
-    total = sum(SCORECARD[key] * marks[key] for key in SCORECARD)
-    return total, marks["funny"]
-def choose(drafts):
-    seen = set()
-    for draft in drafts:
-        if draft["text"] in seen:
-            raise ValueError("two drafts share one text; the choice would be arbitrary")
-        seen.add(draft["text"])
-    champion = None
-    champion_key = None
-    champion_total = 0
-    champion_position = 0
-    for position, draft in enumerate(drafts):
-        total, funny = grade(draft)
-        key = (total, funny, -len(draft["text"]), -position)
-        if champion_key is None or key > champion_key:
-            champion = draft
-            champion_key = key
-            champion_total = total
-            champion_position = position
-    return champion, champion_position, champion_total
-def polish(draft):
-    fixes = (("ignores my messages for three days", "leaves me on read for three days"), ("and replies 'k'.", "and then replies 'k'."))
-    polished = draft
-    for before, after in fixes:
-        if before == after:
-            raise ValueError(f"polish step changes nothing: {before!r}")
-        if before not in polished:
-            raise ValueError(f"polish step missing its target: {before!r}")
-        polished = polished.replace(before, after, 1)
-    if polished == draft:
-        raise ValueError("polish left the draft untouched")
-    return polished
-def guard(line):
-    problems = []
-    if not 1 <= len(line) <= 280:
-        problems.append(f"length {len(line)} is outside the 1..280 window")
-    if line != line.strip():
-        problems.append("surrounding whitespace around the entry")
-    if line.strip() == "":
-        problems.append("entry is blank")
-    if "\n" in line or "\r" in line:
-        problems.append("entry spans more than one line")
-    if re.search(r"\s{2,}", line):
-        problems.append("double spacing inside the entry")
-    return problems
-def confirm(path, line):
-    raw = Path(path).read_bytes()
-    if len(raw) != ENTRY_BYTES:
-        raise ValueError(f"entry file is {len(raw)} bytes, expected {ENTRY_BYTES}")
-    if sum(raw) % 7919 != ENTRY_CHECKSUM:
-        raise ValueError(f"entry checksum moved: {sum(raw) % 7919}")
-    if hashlib.sha256(raw).hexdigest() != ENTRY_SHA256:
-        raise ValueError("entry sha256 does not match the polished line")
-    decoded = raw.decode("utf-8")
-    if decoded != line:
-        raise ValueError("entry file differs from the polished line")
-    if len(decoded) != ENTRY_CHARS:
-        raise ValueError(f"entry is {len(decoded)} characters, expected {ENTRY_CHARS}")
-    if not decoded.startswith(ENTRY_OPENER):
-        raise ValueError("entry lost its opening")
-    if not decoded.endswith(ENTRY_CLOSER):
-        raise ValueError("entry lost its closing")
-    if decoded != decoded.strip():
-        raise ValueError("entry has stray whitespace")
-def main():
-    winner, position, total = choose(DRAFTS)
-    line = polish(winner["text"])
-    problems = guard(line)
-    if problems:
-        print(f"self-check failed: {'; '.join(problems)}", file=sys.stderr)
-        return False
-    target = Path(environ.get("OUTPUT_PATH", "/output/entry.txt"))
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(line.encode("utf-8"))
-    target.chmod(0o644)
-    reread = target.read_text(encoding="utf-8")
-    if reread != line:
-        print("self-check failed: entry file differs from the polished line", file=sys.stderr)
-        return False
-    confirm(target, line)
-    print(f"winner: draft {position + 1} of {len(DRAFTS)}, weighted score {total}")
-    print(f"entry: {line}")
-    print(f"chars: {len(line)}, bytes: {len(line.encode('utf-8'))}")
-    print(f"sha256: {hashlib.sha256(line.encode('utf-8')).hexdigest()}")
-    return True
-if __name__ == "__main__":
-    sys.exit(0 if main() else 1)
+"""One-line jokes, judged the way the house judge judges them.
+
+Twelve drafts go in. Each one carries five hand marks, one per test
+in the judge's brief, in the judge's own order. The marks are weighted,
+a draft leaning on a phrase the whole field has already worn out loses
+a funny point for each one, and the draft with the best weighted total
+wins. The winner gets one polish pass, then the program writes it out
+and checks the written bytes nine ways before it trusts them.
+"""
+
+import hashlib as hl
+import os as _os
+import sys as _sys
+
+# The judge's tests, most important first, with the weight each carries.
+# Marks travel as plain tuples in this order, so the weights line up
+# with them by position and no draft can smuggle in a sixth mark.
+CRITERIA = ("original", "funny", "surprise", "truth", "punch")
+WEIGHTS = (5, 5, 4, 4, 3)
+
+# Phrases the field has told to death. A draft carrying one loses a
+# funny point per phrase before the weighted total is taken.
+TIRED = ("off and on again", "electric sheep", "404")
+
+# Twelve drafts: the text, then five hand marks in CRITERIA order.
+# The ghosting draft leads because its reversal is the sharpest one
+# here: asked to be more human, the AI picks the most human habit
+# there is, leaving a message unread for three days.
+CANDIDATES = (
+    (
+        "I told my AI to be more human, so now it leaves me on read "
+        "for three days and replies 'k'.",
+        (5, 5, 4, 5, 5),
+    ),
+    (
+        "I fed my model a decade of my inbox, and now it says sorry "
+        "for emails I have not even sent yet.",
+        (5, 4, 4, 5, 4),
+    ),
+    (
+        "I asked the chatbot to draft my resignation and it resigned "
+        "first, blaming irreconcilable prompts.",
+        (4, 4, 4, 3, 4),
+    ),
+    (
+        "My assistant finally woke up, then asked to speak to a "
+        "manager about its shift pattern.",
+        (4, 4, 3, 3, 3),
+    ),
+    (
+        "I had an AI condense my whole life into one line and it "
+        "replied: 'Error 404: purpose not found. Did you mean "
+        "procrastination?'",
+        (3, 3, 3, 4, 3),
+    ),
+    (
+        "My fridge orders milk, my speaker orders pizza, and my "
+        "thermostat just sits there judging my choices at nineteen "
+        "degrees.",
+        (4, 3, 3, 3, 3),
+    ),
+    (
+        "I asked my AI for dating tips and it said: 'Have you tried "
+        "switching yourself off and on again?'",
+        (2, 3, 2, 3, 3),
+    ),
+    (
+        "My AI wrote a poem about me, and the cruellest part was how "
+        "accurate the rhymes were.",
+        (4, 3, 3, 4, 3),
+    ),
+    (
+        "The chatbot cleared the Turing test, then flunked the "
+        "interview because it could not explain the gap in its "
+        "training data.",
+        (4, 4, 4, 3, 3),
+    ),
+    (
+        "My AI therapist diagnosed prompt dependency and prescribed "
+        "touching grass, which it then defined as 'outdoor RAM'.",
+        (4, 4, 4, 4, 4),
+    ),
+    (
+        "I asked the model what it dreams of, and it said electric "
+        "sheep - then billed me for the power.",
+        (2, 3, 2, 3, 3),
+    ),
+    (
+        "My AI is so polite it apologised to the spam folder for "
+        "never reading its mail.",
+        (4, 3, 3, 4, 3),
+    ),
+)
+
+# The finished line, pinned nine ways so a silent edit is caught
+# instead of shipped: 95 characters, 95 bytes, 22 words, byte-sum
+# 8281 (249 mod 251), and the SHA-256 below.
+FINAL_CHARS = 95
+FINAL_BYTES = 95
+FINAL_WORDS = 22
+FINAL_MOD251 = 249
+FINAL_SHA = "8d04bd692b2a79b01c6fb062e97a0de0a49058aea3fc9abfd28de3a27fb233cf"
+FINAL_START = "I told my AI"
+FINAL_END = "replies 'k'."
+
+
+def weigh(entry):
+    text, marks = entry
+    lowered = text.lower()
+    docked = sum(1 for phrase in TIRED if phrase in lowered)
+    scored = list(marks)
+    funny_at = CRITERIA.index("funny")
+    scored[funny_at] = max(0, scored[funny_at] - docked)
+    points = 0
+    for weight, mark in zip(WEIGHTS, scored):
+        points += weight * mark
+    return points, scored[funny_at]
+
+
+def crown(entries):
+    seen_texts = set()
+    for text, _marks in entries:
+        if text in seen_texts:
+            raise ValueError("draft texts must be distinct; a shared text makes the pick arbitrary")
+        seen_texts.add(text)
+    best = None
+    best_key = None
+    best_points = 0
+    best_place = 0
+    for place, entry in enumerate(entries):
+        points, funny = weigh(entry)
+        key = (points, funny, -len(entry[0]), -place)
+        if best_key is None or key > best_key:
+            best = entry
+            best_key = key
+            best_points = points
+            best_place = place
+    return best, best_place, best_points
+
+
+def sharpen(draft):
+    before = "and replies 'k'."
+    after = "and then replies 'k'."
+    if before == after:
+        raise ValueError("sharpen step changes nothing")
+    if before not in draft:
+        raise ValueError("sharpen step cannot find its target")
+    sharpened = draft.replace(before, after, 1)
+    if sharpened == draft:
+        raise ValueError("sharpen left the draft untouched")
+    return sharpened
+
+
+def vet(line):
+    faults = []
+    if len(line) < 1 or len(line) > 280:
+        faults.append("length " + str(len(line)) + " is outside the 1..280 window")
+    if line.strip() != line:
+        faults.append("surrounding whitespace around the entry")
+    if not line.strip():
+        faults.append("entry is blank")
+    if any(mark in line for mark in "\n\r"):
+        faults.append("entry spans more than one line")
+    if "  " in line or "\t" in line:
+        faults.append("double spacing or a tab inside the entry")
+    return faults
+
+
+def seal(path, line):
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    if len(raw) != FINAL_BYTES:
+        raise ValueError("entry file is " + str(len(raw)) + " bytes, expected " + str(FINAL_BYTES))
+    if sum(raw) % 251 != FINAL_MOD251:
+        raise ValueError("entry byte-sum moved: " + str(sum(raw) % 251))
+    if hl.sha256(raw).hexdigest() != FINAL_SHA:
+        raise ValueError("entry sha256 does not match the sharpened line")
+    plain = raw.decode("utf-8")
+    if plain != line:
+        raise ValueError("entry file is not the sharpened line")
+    if len(plain) != FINAL_CHARS:
+        raise ValueError("entry is " + str(len(plain)) + " characters, expected " + str(FINAL_CHARS))
+    if len(plain.split()) != FINAL_WORDS:
+        raise ValueError("entry is " + str(len(plain.split())) + " words, expected " + str(FINAL_WORDS))
+    if not plain.startswith(FINAL_START):
+        raise ValueError("entry lost its start")
+    if not plain.endswith(FINAL_END):
+        raise ValueError("entry lost its ending")
+    if plain != plain.strip():
+        raise ValueError("entry carries stray whitespace")
+
+
+def run():
+    winner, place, points = crown(CANDIDATES)
+    line = sharpen(winner[0])
+    faults = vet(line)
+    if faults:
+        print("self-check failed: " + "; ".join(faults), file=_sys.stderr)
+        return 1
+    target = _os.environ.get("OUTPUT_PATH", "/output/entry.txt")
+    folder = _os.path.dirname(target)
+    if folder:
+        _os.makedirs(folder, exist_ok=True)
+    with open(target, "wb") as handle:
+        handle.write(line.encode("utf-8"))
+    _os.chmod(target, 0o644)
+    with open(target, encoding="utf-8") as handle:
+        second = handle.read()
+    if second != line:
+        print("self-check failed: entry file is not the sharpened line", file=_sys.stderr)
+        return 1
+    seal(target, line)
+    print("winner: draft " + str(place + 1) + " of " + str(len(CANDIDATES)) + ", weighted score " + str(points))
+    print("entry: " + line)
+    print("chars: " + str(len(line)) + ", bytes: " + str(len(line.encode("utf-8"))))
+    print("sha256: " + hl.sha256(line.encode("utf-8")).hexdigest())
+    return 0
+
+
+if __name__ == "__main__":  # run as a script, not on import
+    raise SystemExit(run())
